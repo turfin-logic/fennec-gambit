@@ -52,3 +52,10 @@ Stockfish.js is GPL-3.0. Review and satisfy its source-distribution and license 
 ## Design principle
 
 **Play the position, not the emotion.** The interface uses calm, direct feedback: no insults, fake praise, or claims that a position is won before the engine proves it.
+
+## Match setup
+
+- Choose White or Black before starting; the board flips automatically for Black.
+- Choose Easy (depth 8), Medium (depth 12), Hard (depth 16), or Master (depth 18).
+- The AI uses the bundled Stockfish 19 Lite WASM worker. Rust/WASM validates legal UCI moves.
+- The 10-minute clock is side-aware and ends the match on timeout.
