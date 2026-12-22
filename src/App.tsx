@@ -28,6 +28,7 @@ export default function App() {
   const rustReadyRef = useRef(false);
   const engineReadyRef = useRef(false);
   const aiBusyRef = useRef(false);
+  const flaggedRef = useRef<Color | null>(null);
   const [revision, setRevision] = useState(0);
   const [engineState, setEngineState] = useState<EngineState>("loading");
   const [rustReady, setRustReady] = useState(false);
@@ -92,7 +93,7 @@ export default function App() {
           setEvaluation(pawns.startsWith("-") ? pawns : `+${pawns}`);
         }
         const best = line.match(/^bestmove\s+(\S+)/);
-        if (best && best[1] !== "(none)" && alive) {
+        if (best && best[1] !== "(none)" && alive && !flaggedRef.current) {
           const current = gameRef.current;
           const uci = best[1];
           if (rustReadyRef.current && is_legal(current.fen(), uci)) {
@@ -141,6 +142,7 @@ export default function App() {
       const remaining = side === "w" ? whiteTime : blackTime;
       if (remaining <= 1) {
         if (side === "w") setWhiteTime(0); else setBlackTime(0);
+        flaggedRef.current = side;
         setFlaggedColor(side);
         setClockRunning(false);
         workerRef.current?.postMessage("stop");
@@ -255,6 +257,7 @@ export default function App() {
     setPromotion(null);
     setWhiteTime(600);
     setBlackTime(600);
+    flaggedRef.current = null;
     setFlaggedColor(null);
     setDepth(0);
     setEvaluation("—");
@@ -350,7 +353,7 @@ export default function App() {
           <div className="player-strip opponent">
             <div className="avatar fox-avatar">🦊</div>
             <div className="player-meta"><strong>FENNEC AI</strong><span>Stockfish 19 · {humanColor === "w" ? "Black pieces" : "White pieces"}</span></div>
-            <div className="clock">{formatClock(blackTime)}</div>
+            <div className="clock">{formatClock(humanColor === "w" ? blackTime : whiteTime)}</div>
           </div>
 
           <div className="board-frame">
@@ -360,7 +363,7 @@ export default function App() {
           <div className="player-strip human">
             <div className="avatar human-avatar">YOU</div>
             <div className="player-meta"><strong>PLAYER</strong><span>{humanColor === "w" ? "White pieces" : "Black pieces"} · {humanTurn ? "Your turn" : "Hold your position"}</span></div>
-            <div className="clock">{formatClock(whiteTime)}</div>
+            <div className="clock">{formatClock(humanColor === "w" ? whiteTime : blackTime)}</div>
           </div>
 
           {promotion && (
@@ -368,7 +371,7 @@ export default function App() {
               <span>Choose promotion</span>
               {(["q", "r", "b", "n"] as PromotionChoice[]).map((choice) => (
                 <button key={choice} onClick={() => applyHumanMove(promotion.from, promotion.to, choice)}>
-                  {PIECES.w[choice]}
+                  {PIECES[humanColor][choice]}
                 </button>
               ))}
             </div>
