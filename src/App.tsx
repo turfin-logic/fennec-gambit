@@ -42,10 +42,14 @@ export default function App() {
   const [whiteTime, setWhiteTime] = useState(10 * 60);
   const [blackTime, setBlackTime] = useState(10 * 60);
   const [clockRunning, setClockRunning] = useState(false);
+  const [humanColor, setHumanColor] = useState<Color>("w");
+  const [difficulty, setDifficulty] = useState<"easy" | "medium" | "hard" | "master">("hard");
+  const [gameStarted, setGameStarted] = useState(false);
+  const engineDepth = difficulty === "easy" ? 8 : difficulty === "medium" ? 12 : difficulty === "hard" ? 16 : 18;
 
   const game = gameRef.current;
   const isOver = game.isGameOver();
-  const humanTurn = game.turn() === "w";
+  const humanTurn = game.turn() === humanColor;
   const legalTargets = useMemo(() => {
     if (!selected || !humanTurn || thinking || isOver) return new Set<string>();
     return new Set(game.moves({ square: selected, verbose: true }).map((m) => m.to));
@@ -155,8 +159,8 @@ export default function App() {
     setDepth(0);
     setEvaluation("—");
     worker.postMessage(`position fen ${current.fen()}`);
-    worker.postMessage("go depth 18");
-  }, []);
+    worker.postMessage(`go depth ${engineDepth}`);
+  }, [engineDepth]);
 
   const applyHumanMove = useCallback((from: Square, to: Square, promote?: PromotionChoice) => {
     const current = gameRef.current;
@@ -217,7 +221,7 @@ export default function App() {
   const undoTurn = () => {
     if (thinking || !game.history().length) return;
     game.undo();
-    if (game.turn() === "b" && game.history().length) game.undo();
+    if (game.turn() !== humanColor && game.history().length) game.undo();
     setMoveLog(game.history());
     const history = game.history({ verbose: true });
     const last = history.at(-1);
@@ -226,6 +230,26 @@ export default function App() {
     setMessage("Last turn taken back. Think through the position again.");
     setClockRunning(false);
     refresh();
+  };
+
+  const startGame = () => {
+    workerRef.current?.postMessage("stop");
+    aiBusyRef.current = false;
+    setThinking(false);
+    gameRef.current = new Chess();
+    setMoveLog([]);
+    setLastMove(null);
+    setSelected(null);
+    setPromotion(null);
+    setWhiteTime(600);
+    setBlackTime(600);
+    setDepth(0);
+    setEvaluation("—");
+    setMessage(humanColor === "w" ? "Fresh board. White moves first." : "Fennec opens as White. Prepare your response.");
+    setClockRunning(false);
+    setGameStarted(true);
+    refresh();
+    if (humanColor === "b") window.setTimeout(askEngine, 120);
   };
 
   const newGame = () => {
@@ -251,11 +275,13 @@ export default function App() {
     : thinking ? "AI thinking" : humanTurn ? "Your move" : "AI to move";
 
   const squares = Array.from({ length: 64 }, (_, index) => {
-    const row = Math.floor(index / 8);
-    const col = index % 8;
+    const displayRow = Math.floor(index / 8);
+    const displayCol = index % 8;
+    const row = humanColor === "b" ? 7 - displayRow : displayRow;
+    const col = humanColor === "b" ? 7 - displayCol : displayCol;
     const square = `${FILES[col]}${8 - row}` as Square;
     const piece = game.get(square);
-    const isLight = (row + col) % 2 === 0;
+    const isLight = (row + col) % 2 === 1;
     const isSelected = selected === square;
     const isLast = lastMove?.from === square || lastMove?.to === square;
     const isTarget = legalTargets.has(square);
@@ -267,14 +293,39 @@ export default function App() {
         aria-label={`${square}${piece ? ` ${piece.color === "w" ? "white" : "black"} ${piece.type}` : ""}`}
         disabled={!humanTurn || thinking || isOver}
       >
-        {col === 0 && <span className="rank-label">{8 - row}</span>}
-        {row === 7 && <span className="file-label">{FILES[col]}</span>}
+        {displayCol === 0 && <span className="rank-label">{humanColor === "b" ? row + 1 : 8 - row}</span>}
+        {displayRow === 7 && <span className="file-label">{FILES[col]}</span>}
         {piece && <span className={`piece ${piece.color === "w" ? "white-piece" : "black-piece"}`}>{PIECES[piece.color][piece.type]}</span>}
         {isTarget && !piece && <span className="move-dot" />}
         {isTarget && piece && <span className="capture-ring" />}
       </button>
     );
   });
+
+  if (!gameStarted) {
+    return (
+      <main className="app-shell setup-shell">
+        <header className="topbar">
+          <a className="brand" href="/" aria-label="Fennec Gambit home"><span className="brand-mark">♞</span><span><strong>FENNEC</strong><small>GAMBIT</small></span></a>
+          <div className="engine-status"><span className={`status-dot ${engineState === "ready" && rustReady ? "online" : ""}`} />{engineState === "ready" && rustReady ? "AI SYSTEM ONLINE" : engineState === "error" ? "ENGINE ERROR" : "INITIALIZING ENGINES"}</div>
+        </header>
+        <section className="setup-panel">
+          <div className="eyebrow"><span /> HUMAN VS MACHINE</div>
+          <h1>Choose your<br /><em>battle setup.</em></h1>
+          <p>One board. One opponent. Set your side and difficulty.</p>
+          <div className="setup-card"><div className="card-heading">CHOOSE YOUR SIDE</div><div className="setup-options">
+            <button className={`setup-choice ${humanColor === "w" ? "active" : ""}`} onClick={() => setHumanColor("w")}><span>♔</span><strong>White</strong><small>You move first</small></button>
+            <button className={`setup-choice ${humanColor === "b" ? "active" : ""}`} onClick={() => setHumanColor("b")}><span>♚</span><strong>Black</strong><small>AI opens first</small></button>
+          </div></div>
+          <div className="setup-card"><div className="card-heading">AI DIFFICULTY</div><div className="setup-options difficulty-options">
+            {(["easy", "medium", "hard", "master"] as const).map((level) => <button key={level} className={`setup-choice ${difficulty === level ? "active" : ""}`} onClick={() => setDifficulty(level)}><strong>{level[0].toUpperCase() + level.slice(1)}</strong><small>{({easy:"Depth 8",medium:"Depth 12",hard:"Depth 16",master:"Depth 18"})[level]}</small></button>)}
+          </div></div>
+          <button className="primary-button start-button" disabled={engineState !== "ready" || !rustReady} onClick={startGame}>{engineState === "ready" && rustReady ? "START GAME ↗" : "LOADING CHESS ENGINES…"}</button>
+          <p className="setup-footnote">Stockfish 19 Lite · Rust legal-move verification</p>
+        </section>
+      </main>
+    );
+  }
 
   return (
     <main className="app-shell">
@@ -299,7 +350,7 @@ export default function App() {
         <div className="board-column">
           <div className="player-strip opponent">
             <div className="avatar fox-avatar">🦊</div>
-            <div className="player-meta"><strong>FENNEC AI</strong><span>Stockfish 19 · Neural evaluation</span></div>
+            <div className="player-meta"><strong>FENNEC AI</strong><span>Stockfish 19 · {humanColor === "w" ? "Black pieces" : "White pieces"}</span></div>
             <div className="clock">{formatClock(blackTime)}</div>
           </div>
 
@@ -309,7 +360,7 @@ export default function App() {
 
           <div className="player-strip human">
             <div className="avatar human-avatar">YOU</div>
-            <div className="player-meta"><strong>PLAYER</strong><span>{humanTurn ? "White pieces · Your turn" : "White pieces · Hold your position"}</span></div>
+            <div className="player-meta"><strong>PLAYER</strong><span>{humanColor === "w" ? "White pieces" : "Black pieces"} · {humanTurn ? "Your turn" : "Hold your position"}</span></div>
             <div className="clock">{formatClock(whiteTime)}</div>
           </div>
 
@@ -327,7 +378,7 @@ export default function App() {
 
         <aside className="side-panel">
           <div className="panel-card battle-card">
-            <div className="card-heading"><span className="live-pip" /> LIVE MATCH</div>
+            <div className="card-heading"><span className="live-pip" /> LIVE MATCH <span>{difficulty.toUpperCase()}</span></div>
             <div className="match-status">{status}</div>
             <p className="mindset-line">{message}</p>
             <div className="stats-row">
@@ -355,6 +406,7 @@ export default function App() {
           <div className="controls">
             <button className="secondary-button" onClick={undoTurn} disabled={thinking || moveLog.length === 0}>↶ UNDO TURN</button>
             <button className="primary-button" onClick={newGame}>NEW GAME <span>↗</span></button>
+            <button className="secondary-button" onClick={() => { newGame(); setGameStarted(false); }}>SETUP</button>
           </div>
 
           <div className="mindset-note">
