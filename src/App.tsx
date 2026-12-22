@@ -189,10 +189,8 @@ export default function App() {
       setMessage("Checkmate. You found the finish.");
     } else if (current.isDraw()) {
       setMessage("Draw. A balanced result is still a result.");
-    } else if (current.isCheck()) {
-      setMessage("Check. Fennec has to respond.");
     } else {
-      setMessage("Move recorded. Fennec is calculating.");
+      setMessage(current.isCheck() ? "Check. Fennec has to respond." : "Move recorded. Fennec is calculating.");
       window.setTimeout(askEngine, 80);
     }
   }, [askEngine, refresh]);
