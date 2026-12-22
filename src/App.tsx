@@ -45,10 +45,11 @@ export default function App() {
   const [humanColor, setHumanColor] = useState<Color>("w");
   const [difficulty, setDifficulty] = useState<"easy" | "medium" | "hard" | "master">("hard");
   const [gameStarted, setGameStarted] = useState(false);
+  const [flaggedColor, setFlaggedColor] = useState<Color | null>(null);
   const engineDepth = difficulty === "easy" ? 8 : difficulty === "medium" ? 12 : difficulty === "hard" ? 16 : 18;
 
   const game = gameRef.current;
-  const isOver = game.isGameOver();
+  const isOver = game.isGameOver() || flaggedColor !== null;
   const humanTurn = game.turn() === humanColor;
   const legalTargets = useMemo(() => {
     if (!selected || !humanTurn || thinking || isOver) return new Set<string>();
@@ -99,7 +100,7 @@ export default function App() {
               const played = current.move({
                 from: uci.slice(0, 2),
                 to: uci.slice(2, 4),
-                promotion: (uci[4] || "q") as PromotionChoice
+                ...(uci.length > 4 ? { promotion: uci[4] as PromotionChoice } : {})
               });
               if (played) {
                 setLastMove({ from: played.from, to: played.to });
@@ -134,16 +135,26 @@ export default function App() {
   }, [refresh]);
 
   useEffect(() => {
-    if (!clockRunning || isOver) return;
+    if (!clockRunning || isOver || flaggedColor) return;
     const timer = window.setInterval(() => {
-      if (gameRef.current.turn() === "w") {
-        setWhiteTime((v) => Math.max(0, v - 1));
+      const side = gameRef.current.turn();
+      const remaining = side === "w" ? whiteTime : blackTime;
+      if (remaining <= 1) {
+        if (side === "w") setWhiteTime(0); else setBlackTime(0);
+        setFlaggedColor(side);
+        setClockRunning(false);
+        workerRef.current?.postMessage("stop");
+        aiBusyRef.current = false;
+        setThinking(false);
+        setMessage(side === humanColor ? "Your time expired. Fennec wins." : "Fennec ran out of time. You win.");
+      } else if (side === "w") {
+        setWhiteTime(remaining - 1);
       } else {
-        setBlackTime((v) => Math.max(0, v - 1));
+        setBlackTime(remaining - 1);
       }
     }, 1000);
     return () => window.clearInterval(timer);
-  }, [clockRunning, revision, isOver]);
+  }, [clockRunning, revision, isOver, flaggedColor, whiteTime, blackTime, humanColor]);
 
   const askEngine = useCallback(() => {
     const worker = workerRef.current;
@@ -243,6 +254,7 @@ export default function App() {
     setPromotion(null);
     setWhiteTime(600);
     setBlackTime(600);
+    setFlaggedColor(null);
     setDepth(0);
     setEvaluation("—");
     setMessage(humanColor === "w" ? "Fresh board. White moves first." : "Fennec opens as White. Prepare your response.");
@@ -263,6 +275,7 @@ export default function App() {
     setPromotion(null);
     setWhiteTime(600);
     setBlackTime(600);
+    setFlaggedColor(null);
     setDepth(0);
     setEvaluation("—");
     setMessage("Fresh board. Build your position before attacking.");
@@ -270,7 +283,9 @@ export default function App() {
     refresh();
   };
 
-  const status = isOver
+  const status = flaggedColor
+    ? (flaggedColor === humanColor ? "AI wins on time" : "You win on time")
+    : isOver
     ? game.isCheckmate() ? (humanTurn ? "AI wins" : "You win") : "Draw"
     : thinking ? "AI thinking" : humanTurn ? "Your move" : "AI to move";
 
