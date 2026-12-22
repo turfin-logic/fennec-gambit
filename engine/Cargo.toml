@@ -1,0 +1,13 @@
+[package]
+name = "fennec-core"
+version = "0.1.0"
+edition = "2021"
+description = "Rust/WASM legal move verification core for Fennec Gambit"
+license = "MIT"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+chess = "3.2.0"
+wasm-bindgen = "0.2"
