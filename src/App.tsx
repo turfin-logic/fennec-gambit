@@ -222,7 +222,7 @@ export default function App() {
       applyHumanMove(selected, square);
       return;
     }
-    if (piece?.color === "w") {
+    if (piece?.color === humanColor) {
       setSelected(square === selected ? null : square);
       return;
     }
@@ -239,8 +239,9 @@ export default function App() {
     setLastMove(last ? { from: last.from, to: last.to } : null);
     setSelected(null);
     setMessage("Last turn taken back. Think through the position again.");
-    setClockRunning(false);
+    setClockRunning(true);
     refresh();
+    if (game.turn() !== humanColor) window.setTimeout(askEngine, 100);
   };
 
   const startGame = () => {
@@ -258,30 +259,13 @@ export default function App() {
     setDepth(0);
     setEvaluation("—");
     setMessage(humanColor === "w" ? "Fresh board. White moves first." : "Fennec opens as White. Prepare your response.");
-    setClockRunning(false);
+    setClockRunning(true);
     setGameStarted(true);
     refresh();
     if (humanColor === "b") window.setTimeout(askEngine, 120);
   };
 
-  const newGame = () => {
-    workerRef.current?.postMessage("stop");
-    aiBusyRef.current = false;
-    setThinking(false);
-    gameRef.current = new Chess();
-    setMoveLog([]);
-    setLastMove(null);
-    setSelected(null);
-    setPromotion(null);
-    setWhiteTime(600);
-    setBlackTime(600);
-    setFlaggedColor(null);
-    setDepth(0);
-    setEvaluation("—");
-    setMessage("Fresh board. Build your position before attacking.");
-    setClockRunning(false);
-    refresh();
-  };
+  const newGame = () => startGame();
 
   const status = flaggedColor
     ? (flaggedColor === humanColor ? "AI wins on time" : "You win on time")
@@ -421,7 +405,7 @@ export default function App() {
           <div className="controls">
             <button className="secondary-button" onClick={undoTurn} disabled={thinking || moveLog.length === 0}>↶ UNDO TURN</button>
             <button className="primary-button" onClick={newGame}>NEW GAME <span>↗</span></button>
-            <button className="secondary-button" onClick={() => { newGame(); setGameStarted(false); }}>SETUP</button>
+            <button className="secondary-button" onClick={() => { workerRef.current?.postMessage("stop"); aiBusyRef.current = false; setThinking(false); setClockRunning(false); setGameStarted(false); }}>SETUP</button>
           </div>
 
           <div className="mindset-note">
