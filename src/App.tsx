@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Chess, type Square, type PieceSymbol, type Color } from "chess.js";
 import initCore, { legal_moves, is_legal } from "./wasm/fennec_core.js";
 import { requestExternalMove, type DifficultyLevel, type OpponentProvider } from "./ai/externalAi";
+import { buildRelayStartPrompt, buildRelayTurnPrompt, parseRelayReplyToUci } from "./ai/relayParser";
 import { ChessPiece } from "./components/ChessPiece";
 
 type EngineState = "loading" | "ready" | "error";
@@ -121,10 +122,13 @@ export default function App() {
   const [difficulty, setDifficulty] = useState<DifficultyLevel>("hard");
   const [provider, setProvider] = useState<OpponentProvider>(() => {
     const saved = readStoredValue(PROVIDER_STORAGE_KEY, "stockfish");
-    return saved === "gemini" || saved === "openai" ? saved : "stockfish";
+    return saved === "gemini" || saved === "openai" || saved === "relay" ? saved : "stockfish";
   });
   const [geminiKey, setGeminiKey] = useState(() => readStoredValue(GEMINI_STORAGE_KEY, import.meta.env.VITE_GEMINI_API_KEY ?? ""));
   const [openaiKey, setOpenaiKey] = useState(() => readStoredValue(OPENAI_STORAGE_KEY, import.meta.env.VITE_OPENAI_API_KEY ?? ""));
+  const [relayPrompt, setRelayPrompt] = useState("");
+  const [relayInput, setRelayInput] = useState("");
+  const [relayCopied, setRelayCopied] = useState(false);
   const [gameStarted, setGameStarted] = useState(false);
   const [flaggedColor, setFlaggedColor] = useState<Color | null>(null);
 
@@ -165,6 +169,7 @@ export default function App() {
         if (played) {
           setLastMove({ from: played.from, to: played.to });
           setMoveLog((log) => [...log, played.san]);
+          const actor = provider === "relay" ? "Chat" : "Fennec";
           setMessage(
             current.isCheckmate()
               ? "Checkmate."
@@ -172,7 +177,7 @@ export default function App() {
               ? "Draw."
               : current.isCheck()
               ? `Check (${played.san}). Your move.`
-              : customNote || (fallbackNote ? `Fennec played ${played.san} (${fallbackNote}).` : `Fennec played ${played.san}.`)
+              : customNote || (fallbackNote ? `${actor} played ${played.san} (${fallbackNote}).` : `${actor} played ${played.san}. Your move.`)
           );
           refresh();
         }
@@ -186,7 +191,7 @@ export default function App() {
     aiBusyRef.current = false;
     setThinking(false);
     setClockRunning(!current.isGameOver());
-  }, [refresh]);
+  }, [provider, refresh]);
 
   const applyAiUciMoveRef = useRef(applyAiUciMove);
   applyAiUciMoveRef.current = applyAiUciMove;
@@ -292,6 +297,32 @@ export default function App() {
       worker.postMessage(strength.uciGo);
     };
 
+    if (provider === "relay") {
+      const legal = legal_moves(current.fen()).split(" ").filter(Boolean);
+      const history = current.history();
+      const promptText = history.length === 0
+        ? buildRelayStartPrompt(humanColor, current.fen(), legal)
+        : buildRelayTurnPrompt(history[history.length - 1], Math.ceil(history.length / 2), humanColor, current.fen(), legal);
+      setRelayPrompt(promptText);
+      setThinking(false);
+      aiBusyRef.current = false;
+      setClockRunning(true);
+      if (navigator.clipboard?.writeText) {
+        navigator.clipboard.writeText(promptText)
+          .then(() => {
+            setRelayCopied(true);
+            setMessage("Turn copied — paste into ChatGPT, then apply its reply below.");
+            window.setTimeout(() => setRelayCopied(false), 1800);
+          })
+          .catch(() => {
+            setMessage("Copy Turn and paste into ChatGPT, then apply its reply below.");
+          });
+      } else {
+        setMessage("Copy Turn and paste into ChatGPT, then apply its reply below.");
+      }
+      return;
+    }
+
     if (provider !== "stockfish") {
       aiAbortRef.current?.abort();
       const controller = new AbortController();
@@ -344,7 +375,46 @@ export default function App() {
     setMessage("Fennec is calculating...");
     setDepth(0);
     triggerLocalStockfish();
-  }, [activeApiKey, difficulty, provider, strength]);
+  }, [activeApiKey, difficulty, humanColor, provider, strength]);
+
+  const copyRelayText = async (text: string, notice: string) => {
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      setRelayCopied(true);
+      setMessage(notice);
+      window.setTimeout(() => setRelayCopied(false), 1800);
+    } catch {
+      setMessage("Clipboard blocked — copy manually or allow clipboard.");
+    }
+  };
+
+  const applyRelayReply = (rawText: string) => {
+    const current = gameRef.current;
+    if (humanTurn || isOver || !rustReadyRef.current) return;
+    const legal = legal_moves(current.fen()).split(" ").filter(Boolean);
+    const uci = parseRelayReplyToUci(rawText, current, legal);
+    if (!uci) {
+      setMessage("No legal move found in that text (try e.g. e5, Nf6, or g8f6).");
+      return;
+    }
+    setRelayInput("");
+    applyAiUciMoveRef.current(uci);
+  };
+
+  const handleRelayPasteAndPlay = async () => {
+    try {
+      const clip = await navigator.clipboard.readText();
+      if (!clip.trim()) {
+        setMessage("Clipboard is empty. Copy ChatGPT's move first.");
+        return;
+      }
+      setRelayInput(clip);
+      applyRelayReply(clip);
+    } catch {
+      setMessage("Clipboard read blocked — paste ChatGPT's reply in the box.");
+    }
+  };
 
   const applyHumanMove = useCallback((from: Square, to: Square, promote?: PromotionChoice) => {
     const current = gameRef.current;
@@ -434,7 +504,17 @@ export default function App() {
     setDepth(0);
     setEvaluation("0.0");
     setFlipped(humanColor === "b");
-    setMessage(humanColor === "w" ? "White to move." : "Fennec to open.");
+    setRelayInput("");
+    setRelayCopied(false);
+    if (provider === "relay") {
+      const startFen = gameRef.current.fen();
+      const legal = rustReadyRef.current ? legal_moves(startFen).split(" ").filter(Boolean) : [];
+      setRelayPrompt(buildRelayStartPrompt(humanColor, startFen, legal));
+      setMessage(humanColor === "w" ? "Optional: Copy Start Prompt for ChatGPT, then play White." : "Copy Start Prompt for ChatGPT and apply its opening move.");
+    } else {
+      setRelayPrompt("");
+      setMessage(humanColor === "w" ? "White to move." : "Fennec to open.");
+    }
     setClockRunning(true);
     setGameStarted(true);
     refresh();
@@ -444,10 +524,10 @@ export default function App() {
   const statusText = flaggedColor
     ? (flaggedColor === humanColor ? "Fennec wins on time" : "You win on time")
     : isOver
-    ? game.isCheckmate() ? (humanTurn ? "Fennec wins" : "You win") : "Draw"
-    : thinking ? "Fennec thinking" : "Your turn";
+    ? game.isCheckmate() ? (humanTurn ? (provider === "relay" ? "Chat wins" : "Fennec wins") : "You win") : "Draw"
+    : thinking ? "Fennec thinking" : humanTurn ? "Your turn" : (provider === "relay" ? "Awaiting reply" : "Fennec to move");
 
-  const missingExternalKey = provider !== "stockfish" && !activeApiKey.trim();
+  const missingExternalKey = (provider === "gemini" || provider === "openai") && !activeApiKey.trim();
   const enginesOnline = rustReady && (provider !== "stockfish" || engineState === "ready");
 
   const squares = Array.from({ length: 64 }, (_, index) => {
@@ -561,13 +641,20 @@ export default function App() {
 
             <div className="field-group">
               <div className="field-label">Engine Mode</div>
-              <div className="seg-grid three-col">
+              <div className="seg-grid four-col">
                 <button
                   className={`seg-btn compact ${provider === "stockfish" ? "active" : ""}`}
                   onClick={() => { setProvider("stockfish"); writeStoredValue(PROVIDER_STORAGE_KEY, "stockfish"); }}
                 >
                   <strong>Built-in</strong>
                   <small>Stockfish 19</small>
+                </button>
+                <button
+                  className={`seg-btn compact ${provider === "relay" ? "active" : ""}`}
+                  onClick={() => { setProvider("relay"); writeStoredValue(PROVIDER_STORAGE_KEY, "relay"); }}
+                >
+                  <strong>Chat Relay</strong>
+                  <small>Free ChatGPT</small>
                 </button>
                 <button
                   className={`seg-btn compact ${provider === "gemini" ? "active" : ""}`}
@@ -585,7 +672,13 @@ export default function App() {
                 </button>
               </div>
 
-              {provider !== "stockfish" && (
+              {provider === "relay" && (
+                <p className="relay-setup-note">
+                  No API key needed. Copies a 1-line turn prompt for Free ChatGPT and reads any SAN/UCI reply.
+                </p>
+              )}
+
+              {(provider === "gemini" || provider === "openai") && (
                 <div className="key-box">
                   <input
                     id="ai-api-key"
@@ -644,7 +737,7 @@ export default function App() {
         <div className="topbar-actions">
           <span className="engine-pill">
             <span className={`pip ${thinking ? "busy" : enginesOnline ? "ready" : ""}`} />
-            {thinking ? "Calculating" : `${strength.label} · ${strength.rating}`}
+            {thinking ? "Calculating" : provider === "relay" ? "Chat Relay" : `${strength.label} · ${strength.rating}`}
           </span>
         </div>
       </header>
@@ -656,8 +749,8 @@ export default function App() {
               <span className={`seat-badge ${topColor === "w" ? "white" : "black"}`} />
               <div className="player-text">
                 <div className="name-line">
-                  <strong>{topIsHuman ? "You" : "Fennec"}</strong>
-                  <span className="rating-tag">{topIsHuman ? (topColor === "w" ? "White" : "Black") : strength.rating}</span>
+                  <strong>{topIsHuman ? "You" : provider === "relay" ? "Chat" : "Fennec"}</strong>
+                  <span className="rating-tag">{topIsHuman ? (topColor === "w" ? "White" : "Black") : provider === "relay" ? "Relay" : strength.rating}</span>
                 </div>
                 {renderCaptured(topColor)}
               </div>
@@ -676,8 +769,8 @@ export default function App() {
               <span className={`seat-badge ${bottomColor === "w" ? "white" : "black"}`} />
               <div className="player-text">
                 <div className="name-line">
-                  <strong>{!topIsHuman ? "You" : "Fennec"}</strong>
-                  <span className="rating-tag">{!topIsHuman ? (bottomColor === "w" ? "White" : "Black") : strength.rating}</span>
+                  <strong>{!topIsHuman ? "You" : provider === "relay" ? "Chat" : "Fennec"}</strong>
+                  <span className="rating-tag">{!topIsHuman ? (bottomColor === "w" ? "White" : "Black") : provider === "relay" ? "Relay" : strength.rating}</span>
                 </div>
                 {renderCaptured(bottomColor)}
               </div>
@@ -707,13 +800,57 @@ export default function App() {
             </div>
             <div className="match-status">{statusText}</div>
             <p className="status-note">{message}</p>
-            <div className="eval-row">
-              <div className="eval-track" title="Evaluation bar">
-                <span className="eval-fill" style={{ width: `${evalBarPct}%` }} />
+            {provider === "relay" ? (
+              <div className="relay-box">
+                <div className="relay-actions">
+                  <button
+                    type="button"
+                    className="btn-secondary relay-btn"
+                    onClick={() => {
+                      const legal = rustReadyRef.current ? legal_moves(gameRef.current.fen()).split(" ").filter(Boolean) : [];
+                      const text = relayPrompt || buildRelayStartPrompt(humanColor, gameRef.current.fen(), legal);
+                      void copyRelayText(text, moveLog.length === 0 ? "Start prompt copied — paste in ChatGPT." : "Turn prompt copied — paste in ChatGPT.");
+                    }}
+                  >
+                    {relayCopied ? "Copied" : moveLog.length === 0 ? "Copy Start Prompt" : "Copy Turn"}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-primary relay-btn"
+                    disabled={humanTurn || isOver}
+                    onClick={() => { void handleRelayPasteAndPlay(); }}
+                  >
+                    Paste & Play
+                  </button>
+                </div>
+                <form
+                  className="relay-form"
+                  onSubmit={(event) => {
+                    event.preventDefault();
+                    applyRelayReply(relayInput);
+                  }}
+                >
+                  <input
+                    type="text"
+                    placeholder={humanTurn ? "Play your move first..." : "Paste ChatGPT move (e.g. e5, Nf6, g8f6)..."}
+                    value={relayInput}
+                    disabled={humanTurn || isOver}
+                    onChange={(event) => setRelayInput(event.target.value)}
+                  />
+                  <button type="submit" className="btn-secondary relay-apply" disabled={humanTurn || isOver || !relayInput.trim()}>
+                    Play
+                  </button>
+                </form>
               </div>
-              <span className="eval-num">{evaluation}</span>
-              {depth > 0 && <span className="depth-num">d{depth}</span>}
-            </div>
+            ) : (
+              <div className="eval-row">
+                <div className="eval-track" title="Evaluation bar">
+                  <span className="eval-fill" style={{ width: `${evalBarPct}%` }} />
+                </div>
+                <span className="eval-num">{evaluation}</span>
+                {depth > 0 && <span className="depth-num">d{depth}</span>}
+              </div>
+            )}
           </div>
 
           <div className="card moves-card">

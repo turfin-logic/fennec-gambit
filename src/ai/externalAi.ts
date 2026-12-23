@@ -1,8 +1,8 @@
-export type OpponentProvider = "stockfish" | "gemini" | "openai";
+export type OpponentProvider = "stockfish" | "relay" | "gemini" | "openai";
 export type DifficultyLevel = "easy" | "medium" | "hard" | "master";
 
 export interface ExternalMoveRequest {
-  provider: Exclude<OpponentProvider, "stockfish">;
+  provider: "gemini" | "openai";
   apiKey: string;
   fen: string;
   history: string[];
