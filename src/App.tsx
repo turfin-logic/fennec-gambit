@@ -151,7 +151,7 @@ export default function App() {
         if (alive) setMessage("Rust rules core failed to load. Check the build setup.");
       });
 
-    const worker = new Worker("/engine/stockfish-19-lite-single.js");
+    const worker = new Worker(`${import.meta.env.BASE_URL}engine/stockfish-19-lite-single.js`);
     workerRef.current = worker;
     worker.onmessage = (event: MessageEvent<string>) => {
       const line = String(event.data ?? "").trim();
@@ -430,7 +430,7 @@ export default function App() {
     return (
       <main className="app-shell setup-shell">
         <header className="topbar">
-          <a className="brand" href="/" aria-label="Fennec Gambit home"><span className="brand-mark">♞</span><span><strong>FENNEC</strong><small>GAMBIT</small></span></a>
+          <a className="brand" href={import.meta.env.BASE_URL} aria-label="Fennec Gambit home"><span className="brand-mark">♞</span><span><strong>FENNEC</strong><small>GAMBIT</small></span></a>
           <div className="engine-status"><span className={`status-dot ${enginesOnline ? "online" : ""}`} />{statusBannerText}</div>
         </header>
         <section className="setup-panel">
@@ -512,7 +512,7 @@ export default function App() {
   return (
     <main className="app-shell">
       <header className="topbar">
-        <a className="brand" href="/" aria-label="Fennec Gambit home">
+        <a className="brand" href={import.meta.env.BASE_URL} aria-label="Fennec Gambit home">
           <span className="brand-mark">♞</span>
           <span><strong>FENNEC</strong><small>GAMBIT</small></span>
         </a>
