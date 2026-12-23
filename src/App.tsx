@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Chess, type Square, type PieceSymbol, type Color } from "chess.js";
+import { Chess, type Square, type PieceSymbol, type Color, type Move } from "chess.js";
 import initCore, { legal_moves, is_legal } from "./wasm/fennec_core.js";
 import { requestExternalMove, type DifficultyLevel, type EngineMode } from "./ai/externalAi";
+import { playChessSound, setSoundMuted } from "./audio/chessAudio";
 import { ChessPiece } from "./components/ChessPiece";
 
 type EngineState = "loading" | "ready" | "error";
@@ -10,6 +11,7 @@ type LastMove = { from: string; to: string };
 
 const MODE_STORAGE_KEY = "fennec_engine_mode";
 const KEY_STORAGE_KEY = "fennec_access_key";
+const MUTE_STORAGE_KEY = "fennec_sound_muted";
 const FILES = "abcdefgh";
 
 const STRENGTH_META: Record<DifficultyLevel, { label: string; rating: string; skill: number; uciGo: string }> = {
@@ -48,6 +50,41 @@ function formatClock(seconds: number): string {
   const mm = Math.floor(seconds / 60).toString().padStart(2, "0");
   const ss = (seconds % 60).toString().padStart(2, "0");
   return `${mm}:${ss}`;
+}
+
+function playMoveAudio(current: Chess, played: Move, actorIsHuman: boolean): void {
+  if (current.isCheckmate()) {
+    playChessSound(actorIsHuman ? "win" : "loss");
+  } else if (current.isDraw()) {
+    playChessSound("draw");
+  } else if (current.isCheck()) {
+    playChessSound("check");
+  } else if (played.captured) {
+    playChessSound("capture");
+  } else if (played.san.startsWith("O-")) {
+    playChessSound("castle");
+  } else {
+    playChessSound("move");
+  }
+}
+
+function SoundIcon({ muted }: { muted: boolean }) {
+  return (
+    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
+      {muted ? (
+        <>
+          <line x1="22" y1="9" x2="16" y2="15" />
+          <line x1="16" y1="9" x2="22" y2="15" />
+        </>
+      ) : (
+        <>
+          <path d="M15.54 8.46a5 5 0 0 1 0 7.07" />
+          <path d="M19.07 4.93a10 10 0 0 1 0 14.14" />
+        </>
+      )}
+    </svg>
+  );
 }
 
 function computeMaterial(game: Chess) {
@@ -123,8 +160,23 @@ export default function App() {
     return saved === "key" ? "key" : "standard";
   });
   const [accessKey, setAccessKey] = useState(() => readStoredValue(KEY_STORAGE_KEY, ""));
+  const [muted, setMuted] = useState(() => readStoredValue(MUTE_STORAGE_KEY, "") === "1");
+  const [overlayDismissed, setOverlayDismissed] = useState(false);
   const [gameStarted, setGameStarted] = useState(false);
   const [flaggedColor, setFlaggedColor] = useState<Color | null>(null);
+
+  useEffect(() => {
+    setSoundMuted(muted);
+  }, [muted]);
+
+  const toggleSound = () => {
+    setMuted((prev) => {
+      const next = !prev;
+      setSoundMuted(next);
+      writeStoredValue(MUTE_STORAGE_KEY, next ? "1" : "");
+      return next;
+    });
+  };
 
   const strength = STRENGTH_META[difficulty];
   const game = gameRef.current;
@@ -160,6 +212,7 @@ export default function App() {
           ...(uci.length > 4 ? { promotion: uci[4] as PromotionChoice } : {})
         });
         if (played) {
+          playMoveAudio(current, played, false);
           setLastMove({ from: played.from, to: played.to });
           setMoveLog((log) => [...log, played.san]);
           setMessage(
@@ -261,6 +314,7 @@ export default function App() {
         aiAbortRef.current?.abort();
         aiBusyRef.current = false;
         setThinking(false);
+        playChessSound(side === humanColor ? "loss" : "win");
         setMessage(side === humanColor ? "Time expired. Fennec wins." : "Time expired. You win.");
       } else if (side === "w") {
         setWhiteTime(remaining - 1);
@@ -362,6 +416,7 @@ export default function App() {
       ...(chosen.length === 5 ? { promotion: chosen[4] as PromotionChoice } : {})
     });
     if (!played) return;
+    playMoveAudio(current, played, true);
     setLastMove({ from: played.from, to: played.to });
     setMoveLog((log) => [...log, played.san]);
     setSelected(null);
@@ -406,6 +461,7 @@ export default function App() {
     const last = history.at(-1);
     setLastMove(last ? { from: last.from, to: last.to } : null);
     setSelected(null);
+    setOverlayDismissed(false);
     setMessage("Move undone.");
     setClockRunning(true);
     refresh();
@@ -427,6 +483,7 @@ export default function App() {
     setBlackTime(600);
     flaggedRef.current = null;
     setFlaggedColor(null);
+    setOverlayDismissed(false);
     setDepth(0);
     setEvaluation("0.0");
     setFlipped(humanColor === "b");
@@ -442,6 +499,45 @@ export default function App() {
     : isOver
     ? game.isCheckmate() ? (humanTurn ? "Fennec wins" : "You win") : "Draw"
     : thinking ? "Fennec thinking" : "Your turn";
+
+  const endResult = useMemo(() => {
+    if (!isOver) return null;
+    const totalMoves = Math.max(1, Math.ceil(moveLog.length / 2));
+    if (flaggedColor) {
+      const humanLost = flaggedColor === humanColor;
+      return {
+        outcome: humanLost ? ("loss" as const) : ("win" as const),
+        badge: "TIME OUT",
+        title: humanLost ? "Fennec Wins" : "You Win",
+        subtitle: humanLost ? "You lost on time" : "Fennec ran out of time",
+        kingColor: flaggedColor
+      };
+    }
+    if (game.isCheckmate()) {
+      const humanLost = humanTurn;
+      return {
+        outcome: humanLost ? ("loss" as const) : ("win" as const),
+        badge: "CHECKMATE",
+        title: humanLost ? "Fennec Wins" : "You Win",
+        subtitle: humanLost ? `You lost by checkmate · ${totalMoves} moves` : `Checkmate in ${totalMoves} moves`,
+        kingColor: game.turn()
+      };
+    }
+    const drawReason = game.isStalemate()
+      ? "Stalemate"
+      : game.isThreefoldRepetition()
+      ? "Threefold repetition"
+      : game.isInsufficientMaterial()
+      ? "Insufficient material"
+      : "50-move rule";
+    return {
+      outcome: "draw" as const,
+      badge: game.isStalemate() ? "STALEMATE" : "DRAW",
+      title: "Draw",
+      subtitle: `${drawReason} · ${totalMoves} moves`,
+      kingColor: humanColor
+    };
+  }, [flaggedColor, game, humanColor, humanTurn, isOver, moveLog.length]);
 
   const missingKey = mode === "key" && !accessKey.trim();
   const engineOnline = rustReady && (mode === "key" || engineState === "ready");
@@ -506,10 +602,15 @@ export default function App() {
             <span className="brand-crest" aria-hidden="true">♞</span>
             <span className="brand-title">Fennec Gambit</span>
           </a>
-          <span className="engine-pill">
-            <span className={`pip ${engineOnline ? "ready" : ""}`} />
-            {engineOnline ? "Ready" : engineState === "error" ? "Error" : "Loading"}
-          </span>
+          <div className="topbar-actions">
+            <button type="button" className="icon-toggle" onClick={toggleSound} aria-label={muted ? "Unmute sound" : "Mute sound"} title={muted ? "Unmute sound" : "Mute sound"}>
+              <SoundIcon muted={muted} />
+            </button>
+            <span className="engine-pill">
+              <span className={`pip ${engineOnline ? "ready" : ""}`} />
+              {engineOnline ? "Ready" : engineState === "error" ? "Error" : "Loading"}
+            </span>
+          </div>
         </header>
 
         <section className="setup-center">
@@ -621,6 +722,9 @@ export default function App() {
           <span className="brand-title">Fennec Gambit</span>
         </a>
         <div className="topbar-actions">
+          <button type="button" className="icon-toggle" onClick={toggleSound} aria-label={muted ? "Unmute sound" : "Mute sound"} title={muted ? "Unmute sound" : "Mute sound"}>
+            <SoundIcon muted={muted} />
+          </button>
           <span className="engine-pill">
             <span className={`pip ${thinking ? "busy" : engineOnline ? "ready" : ""}`} />
             {thinking ? "Thinking" : `${strength.label} · ${strength.rating}`}
@@ -648,6 +752,26 @@ export default function App() {
 
           <div className="board-frame">
             <div className="board">{squares}</div>
+            {endResult && !overlayDismissed && (
+              <div className={`result-overlay outcome-${endResult.outcome}`} role="dialog" aria-label={endResult.title}>
+                <div className="result-card">
+                  <div className="result-emblem">
+                    <ChessPiece type="k" color={endResult.kingColor} />
+                  </div>
+                  <span className="result-badge">{endResult.badge}</span>
+                  <h2 className="result-title">{endResult.title}</h2>
+                  <p className="result-sub">{endResult.subtitle}</p>
+                  <div className="result-actions">
+                    <button type="button" className="btn-primary" onClick={startGame}>
+                      {endResult.outcome === "loss" ? "Rematch" : "New Game"}
+                    </button>
+                    <button type="button" className="btn-secondary" onClick={() => setOverlayDismissed(true)}>
+                      Review Board
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
           </div>
 
           <div className="player-row">
