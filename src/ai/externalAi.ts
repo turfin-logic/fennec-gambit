@@ -18,23 +18,36 @@ export interface ExternalMoveResult {
 }
 
 const DIFFICULTY_GUIDANCE: Record<DifficultyLevel, string> = {
-  easy: "Play like a casual club player (~1100 Elo): solid natural moves, avoid obvious blunders but don't calculate deep engine lines.",
-  medium: "Play like an intermediate club player (~1500 Elo): develop pieces, fight for the center, spot basic tactics.",
-  hard: "Play like a strong tournament player (~2000 Elo): calculate tactics carefully, maximize piece activity and king safety.",
-  master: "Play with maximum grandmaster precision: choose the objectively strongest move in the position."
+  easy: "Play solid, natural club moves (~1300 Elo). Develop pieces, castle early, and never drop pieces for free.",
+  medium: "Play strong tactical chess (~1750 Elo). Fight for the center, spot 2-move forks/pins/skewers, and protect weak pawns like f2/f7.",
+  hard: "Play like a FIDE Master (~2200 Elo). Calculate forcing lines (checks, captures, threats), punish overextended pawns, and prioritize king safety.",
+  master: "Play at Grandmaster strength (~2600+ Elo). Evaluate candidate moves concretely, spot deep tactical refutations, and choose the objectively strongest continuation."
+};
+
+const GEMINI_THINKING_BUDGET: Record<DifficultyLevel, number> = {
+  easy: 0,
+  medium: 512,
+  hard: 1536,
+  master: 3072
 };
 
 function buildPrompt(req: ExternalMoveRequest): string {
-  const sideToMove = req.fen.split(" ")[1] === "w" ? "White" : "Black";
-  const recentMoves = req.history.length ? req.history.slice(-16).join(" ") : "(opening position)";
+  const parts = req.fen.split(" ");
+  const sideToMove = parts[1] === "w" ? "White" : "Black";
+  const castling = parts[2] || "-";
+  const moveNumber = parts[5] || "1";
+  const recentMoves = req.history.length ? req.history.slice(-24).join(" ") : "(starting position)";
+
   return [
-    `You are playing chess as ${sideToMove}.`,
+    `You are Fennec playing ${sideToMove} on move ${moveNumber}.`,
     DIFFICULTY_GUIDANCE[req.difficulty],
-    `Current FEN: ${req.fen}`,
-    `Recent moves (SAN): ${recentMoves}`,
+    `FEN: ${req.fen}`,
+    `Castling rights: ${castling}`,
+    `Game history (SAN): ${recentMoves}`,
     `Legal moves (UCI): ${req.legalMoves.join(" ")}`,
-    `Choose exactly ONE move from the Legal moves list above.`,
-    `Respond ONLY with valid JSON matching: {"move":"<uci>","note":"<short tactical reason under 14 words>"}.`
+    `Before picking a move: check all checks, captures, hanging pieces, and immediate mate threats (like Qh4/Qf2/Bc5 tactics).`,
+    `Pick strictly ONE move from Legal moves above.`,
+    `Return ONLY JSON: {"move":"<exact uci>","note":"<concise chess explanation, max 12 words>"}`
   ].join("\n");
 }
 
@@ -66,7 +79,7 @@ function extractLegalMove(rawText: string, legalMoves: string[]): { uci: string;
         return { uci: matched, note: noteText };
       }
     } catch {
-      // Fall back to token extraction below.
+      // Fall back to token match below.
     }
   }
 
@@ -79,98 +92,127 @@ function extractLegalMove(rawText: string, legalMoves: string[]): { uci: string;
     }
   }
 
-  throw new Error("External AI did not return a legal UCI move.");
+  throw new Error("Invalid move response from external model.");
 }
 
 async function parseErrorMessage(response: Response): Promise<string> {
   try {
-    const data = (await response.json()) as { error?: { message?: string; status?: string; code?: string } };
+    const data = (await response.json()) as { error?: { message?: string } };
     if (data?.error?.message) {
       return data.error.message;
     }
   } catch {
-    // Ignore JSON parse error on error body.
+    // Ignore non-JSON error payloads.
   }
   return `HTTP ${response.status}`;
+}
+
+async function fetchWithRetry(
+  url: string,
+  init: RequestInit,
+  signal?: AbortSignal,
+  retries = 1
+): Promise<Response> {
+  let attempt = 0;
+  while (true) {
+    const res = await fetch(url, { ...init, signal });
+    if (res.ok || attempt >= retries || ![429, 500, 502, 503, 504].includes(res.status)) {
+      return res;
+    }
+    attempt += 1;
+    await new Promise((resolve) => setTimeout(resolve, 700 * attempt));
+  }
 }
 
 export async function requestExternalMove(req: ExternalMoveRequest): Promise<ExternalMoveResult> {
   const apiKey = req.apiKey.trim();
   if (!apiKey) {
-    throw new Error(`Missing ${req.provider === "gemini" ? "Gemini" : "OpenAI"} API key.`);
+    throw new Error("API key is empty.");
   }
   if (!req.legalMoves.length) {
     throw new Error("No legal moves available.");
   }
 
   const prompt = buildPrompt(req);
-  const temperature = req.difficulty === "easy" ? 0.75 : req.difficulty === "medium" ? 0.45 : 0.2;
+  const temperature = req.difficulty === "easy" ? 0.55 : req.difficulty === "medium" ? 0.3 : 0.12;
 
   if (req.provider === "gemini") {
     const model = "gemini-2.5-flash";
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`;
-    const response = await fetch(url, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      signal: req.signal,
-      body: JSON.stringify({
-        contents: [{ role: "user", parts: [{ text: prompt }] }],
-        generationConfig: {
-          temperature,
-          responseMimeType: "application/json"
-        }
-      })
-    });
+    const response = await fetchWithRetry(
+      url,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          contents: [{ role: "user", parts: [{ text: prompt }] }],
+          generationConfig: {
+            temperature,
+            maxOutputTokens: 2048,
+            responseMimeType: "application/json",
+            thinkingConfig: {
+              thinkingBudget: GEMINI_THINKING_BUDGET[req.difficulty]
+            }
+          }
+        })
+      },
+      req.signal,
+      1
+    );
 
     if (!response.ok) {
       const msg = await parseErrorMessage(response);
-      throw new Error(`Gemini API (${response.status}): ${msg}`);
+      throw new Error(`Cloud engine (${response.status}): ${msg}`);
     }
 
     const payload = (await response.json()) as {
       candidates?: Array<{ content?: { parts?: Array<{ text?: string; thought?: boolean }> } }>;
     };
     const parts = payload.candidates?.[0]?.content?.parts ?? [];
-    const text = parts
-      .filter((part) => !part.thought && typeof part.text === "string")
-      .map((part) => part.text ?? "")
-      .join("\n")
-      .trim() || parts.map((part) => part.text ?? "").join("\n").trim();
+    const text =
+      parts
+        .filter((part) => !part.thought && typeof part.text === "string")
+        .map((part) => part.text ?? "")
+        .join("\n")
+        .trim() || parts.map((part) => part.text ?? "").join("\n").trim();
 
     if (!text) {
-      throw new Error("Gemini returned an empty response.");
+      throw new Error("Cloud engine returned an empty response.");
     }
 
     const extracted = extractLegalMove(text, req.legalMoves);
-    return {
-      uci: extracted.uci,
-      note: extracted.note,
-      model
-    };
+    return { uci: extracted.uci, note: extracted.note, model };
   }
 
-  const model = "gpt-4o-mini";
-  const response = await fetch("https://api.openai.com/v1/chat/completions", {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${apiKey}`
+  const model = req.difficulty === "hard" || req.difficulty === "master" ? "gpt-4o" : "gpt-4o-mini";
+  const response = await fetchWithRetry(
+    "https://api.openai.com/v1/chat/completions",
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${apiKey}`
+      },
+      body: JSON.stringify({
+        model,
+        temperature,
+        response_format: { type: "json_object" },
+        messages: [
+          {
+            role: "system",
+            content: "You are a strong chess master. Analyze tactics deeply and output only valid JSON with one legal UCI move."
+          },
+          { role: "user", content: prompt }
+        ]
+      })
     },
-    signal: req.signal,
-    body: JSON.stringify({
-      model,
-      temperature,
-      response_format: { type: "json_object" },
-      messages: [
-        { role: "system", content: "You are a chess engine that outputs only valid JSON with a legal UCI move." },
-        { role: "user", content: prompt }
-      ]
-    })
-  });
+    req.signal,
+    0
+  );
 
   if (!response.ok) {
     const msg = await parseErrorMessage(response);
-    throw new Error(`OpenAI API (${response.status}): ${msg}`);
+    throw new Error(`Cloud engine (${response.status}): ${msg}`);
   }
 
   const payload = (await response.json()) as {
@@ -178,13 +220,9 @@ export async function requestExternalMove(req: ExternalMoveRequest): Promise<Ext
   };
   const text = payload.choices?.[0]?.message?.content?.trim() ?? "";
   if (!text) {
-    throw new Error("OpenAI returned an empty response.");
+    throw new Error("Cloud engine returned an empty response.");
   }
 
   const extracted = extractLegalMove(text, req.legalMoves);
-  return {
-    uci: extracted.uci,
-    note: extracted.note,
-    model
-  };
+  return { uci: extracted.uci, note: extracted.note, model };
 }
