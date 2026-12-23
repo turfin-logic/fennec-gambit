@@ -1,17 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Chess, type Square, type PieceSymbol, type Color } from "chess.js";
 import initCore, { legal_moves, is_legal } from "./wasm/fennec_core.js";
-import { requestExternalMove, type DifficultyLevel, type OpponentProvider } from "./ai/externalAi";
-import { buildRelayStartPrompt, buildRelayTurnPrompt, parseRelayReplyToUci } from "./ai/relayParser";
+import { requestExternalMove, type DifficultyLevel, type EngineMode } from "./ai/externalAi";
 import { ChessPiece } from "./components/ChessPiece";
 
 type EngineState = "loading" | "ready" | "error";
 type PromotionChoice = "q" | "r" | "b" | "n";
 type LastMove = { from: string; to: string };
 
-const PROVIDER_STORAGE_KEY = "fennec_ai_provider";
-const GEMINI_STORAGE_KEY = "fennec_gemini_api_key";
-const OPENAI_STORAGE_KEY = "fennec_openai_api_key";
+const MODE_STORAGE_KEY = "fennec_engine_mode";
+const KEY_STORAGE_KEY = "fennec_access_key";
 const FILES = "abcdefgh";
 
 const STRENGTH_META: Record<DifficultyLevel, { label: string; rating: string; skill: number; uciGo: string }> = {
@@ -57,7 +55,7 @@ function computeMaterial(game: Chess) {
     w: { q: 0, r: 0, b: 0, n: 0, p: 0 },
     b: { q: 0, r: 0, b: 0, n: 0, p: 0 }
   };
-  let kingSq: Record<Color, Square | null> = { w: null, b: null };
+  const kingSq: Record<Color, Square | null> = { w: null, b: null };
 
   for (const row of game.board()) {
     for (const cell of row) {
@@ -120,19 +118,14 @@ export default function App() {
   const [humanColor, setHumanColor] = useState<Color>("w");
   const [flipped, setFlipped] = useState(false);
   const [difficulty, setDifficulty] = useState<DifficultyLevel>("hard");
-  const [provider, setProvider] = useState<OpponentProvider>(() => {
-    const saved = readStoredValue(PROVIDER_STORAGE_KEY, "stockfish");
-    return saved === "gemini" || saved === "openai" || saved === "relay" ? saved : "stockfish";
+  const [mode, setMode] = useState<EngineMode>(() => {
+    const saved = readStoredValue(MODE_STORAGE_KEY, "standard");
+    return saved === "key" ? "key" : "standard";
   });
-  const [geminiKey, setGeminiKey] = useState(() => readStoredValue(GEMINI_STORAGE_KEY, import.meta.env.VITE_GEMINI_API_KEY ?? ""));
-  const [openaiKey, setOpenaiKey] = useState(() => readStoredValue(OPENAI_STORAGE_KEY, import.meta.env.VITE_OPENAI_API_KEY ?? ""));
-  const [relayPrompt, setRelayPrompt] = useState("");
-  const [relayInput, setRelayInput] = useState("");
-  const [relayCopied, setRelayCopied] = useState(false);
+  const [accessKey, setAccessKey] = useState(() => readStoredValue(KEY_STORAGE_KEY, ""));
   const [gameStarted, setGameStarted] = useState(false);
   const [flaggedColor, setFlaggedColor] = useState<Color | null>(null);
 
-  const activeApiKey = provider === "gemini" ? geminiKey : provider === "openai" ? openaiKey : "";
   const strength = STRENGTH_META[difficulty];
   const game = gameRef.current;
   const isOver = game.isGameOver() || flaggedColor !== null;
@@ -154,7 +147,7 @@ export default function App() {
     }
   }, [moveLog.length]);
 
-  const applyAiUciMove = useCallback((uci: string, customNote?: string) => {
+  const applyOpponentMove = useCallback((uci: string, customNote?: string) => {
     const current = gameRef.current;
     const fallbackNote = fallbackReasonRef.current;
     fallbackReasonRef.current = null;
@@ -169,7 +162,6 @@ export default function App() {
         if (played) {
           setLastMove({ from: played.from, to: played.to });
           setMoveLog((log) => [...log, played.san]);
-          const actor = provider === "relay" ? "Chat" : "Fennec";
           setMessage(
             current.isCheckmate()
               ? "Checkmate."
@@ -177,12 +169,12 @@ export default function App() {
               ? "Draw."
               : current.isCheck()
               ? `Check (${played.san}). Your move.`
-              : customNote || (fallbackNote ? `${actor} played ${played.san} (${fallbackNote}).` : `${actor} played ${played.san}. Your move.`)
+              : customNote || (fallbackNote ? `Fennec played ${played.san} (${fallbackNote}).` : `Fennec played ${played.san}.`)
           );
           refresh();
         }
       } catch (error) {
-        console.error("Engine returned an invalid move:", error);
+        console.error("Invalid move returned:", error);
         setMessage("Move could not be applied. Start a new game.");
       }
     } else {
@@ -191,10 +183,10 @@ export default function App() {
     aiBusyRef.current = false;
     setThinking(false);
     setClockRunning(!current.isGameOver());
-  }, [provider, refresh]);
+  }, [refresh]);
 
-  const applyAiUciMoveRef = useRef(applyAiUciMove);
-  applyAiUciMoveRef.current = applyAiUciMove;
+  const applyOpponentMoveRef = useRef(applyOpponentMove);
+  applyOpponentMoveRef.current = applyOpponentMove;
 
   useEffect(() => {
     let alive = true;
@@ -205,7 +197,7 @@ export default function App() {
         setRustReady(true);
       })
       .catch((error) => {
-        console.error("Rust core failed to load:", error);
+        console.error("Rules core failed to load:", error);
         if (alive) setMessage("Move validator failed to load.");
       });
 
@@ -237,12 +229,12 @@ export default function App() {
 
         const best = line.match(/^bestmove\s+(\S+)/);
         if (best && best[1] !== "(none)" && alive && !flaggedRef.current) {
-          applyAiUciMoveRef.current(best[1]);
+          applyOpponentMoveRef.current(best[1]);
         }
       }
     };
     worker.onerror = (event) => {
-      console.error("Stockfish worker error:", event);
+      console.error("Engine worker error:", event);
       if (alive) setEngineState("error");
     };
     worker.postMessage("uci");
@@ -279,13 +271,13 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, [clockRunning, revision, isOver, flaggedColor, whiteTime, blackTime, humanColor]);
 
-  const askEngine = useCallback(() => {
+  const askOpponent = useCallback(() => {
     const worker = workerRef.current;
     const current = gameRef.current;
     fallbackReasonRef.current = null;
     if (!rustReadyRef.current || current.isGameOver()) return;
 
-    const triggerLocalStockfish = () => {
+    const triggerLocalSearch = () => {
       if (!worker || !engineReadyRef.current) {
         aiBusyRef.current = false;
         setThinking(false);
@@ -297,33 +289,7 @@ export default function App() {
       worker.postMessage(strength.uciGo);
     };
 
-    if (provider === "relay") {
-      const legal = legal_moves(current.fen()).split(" ").filter(Boolean);
-      const history = current.history();
-      const promptText = history.length === 0
-        ? buildRelayStartPrompt(humanColor, current.fen(), legal)
-        : buildRelayTurnPrompt(history[history.length - 1], Math.ceil(history.length / 2), humanColor, current.fen(), legal);
-      setRelayPrompt(promptText);
-      setThinking(false);
-      aiBusyRef.current = false;
-      setClockRunning(true);
-      if (navigator.clipboard?.writeText) {
-        navigator.clipboard.writeText(promptText)
-          .then(() => {
-            setRelayCopied(true);
-            setMessage("Turn copied — paste into ChatGPT, then apply its reply below.");
-            window.setTimeout(() => setRelayCopied(false), 1800);
-          })
-          .catch(() => {
-            setMessage("Copy Turn and paste into ChatGPT, then apply its reply below.");
-          });
-      } else {
-        setMessage("Copy Turn and paste into ChatGPT, then apply its reply below.");
-      }
-      return;
-    }
-
-    if (provider !== "stockfish") {
+    if (mode === "key") {
       aiAbortRef.current?.abort();
       const controller = new AbortController();
       aiAbortRef.current = controller;
@@ -336,8 +302,7 @@ export default function App() {
       const legal = legal_moves(current.fen()).split(" ").filter(Boolean);
 
       requestExternalMove({
-        provider,
-        apiKey: activeApiKey,
+        apiKey: accessKey,
         fen: current.fen(),
         history: current.history(),
         legalMoves: legal,
@@ -346,16 +311,16 @@ export default function App() {
       })
         .then((result) => {
           if (controller.signal.aborted || flaggedRef.current) return;
-          applyAiUciMoveRef.current(result.uci, result.note || undefined);
+          applyOpponentMoveRef.current(result.uci, result.note || undefined);
         })
         .catch((error: unknown) => {
           if (controller.signal.aborted || flaggedRef.current) return;
-          const errMsg = error instanceof Error ? error.message : "Cloud timeout";
-          console.warn("External move fallback:", error);
+          const errMsg = error instanceof Error ? error.message : "Request failed";
+          console.warn("Remote fallback:", error);
           if (worker && engineReadyRef.current) {
-            fallbackReasonRef.current = errMsg.includes("429") ? "rate limit fallback" : "engine fallback";
-            setMessage("Switching to built-in engine...");
-            triggerLocalStockfish();
+            fallbackReasonRef.current = errMsg.includes("429") ? "rate limit fallback" : "fallback active";
+            setMessage("Switching to offline engine...");
+            triggerLocalSearch();
           } else {
             aiBusyRef.current = false;
             setThinking(false);
@@ -374,47 +339,8 @@ export default function App() {
     setClockRunning(true);
     setMessage("Fennec is calculating...");
     setDepth(0);
-    triggerLocalStockfish();
-  }, [activeApiKey, difficulty, humanColor, provider, strength]);
-
-  const copyRelayText = async (text: string, notice: string) => {
-    if (!text) return;
-    try {
-      await navigator.clipboard.writeText(text);
-      setRelayCopied(true);
-      setMessage(notice);
-      window.setTimeout(() => setRelayCopied(false), 1800);
-    } catch {
-      setMessage("Clipboard blocked — copy manually or allow clipboard.");
-    }
-  };
-
-  const applyRelayReply = (rawText: string) => {
-    const current = gameRef.current;
-    if (humanTurn || isOver || !rustReadyRef.current) return;
-    const legal = legal_moves(current.fen()).split(" ").filter(Boolean);
-    const uci = parseRelayReplyToUci(rawText, current, legal);
-    if (!uci) {
-      setMessage("No legal move found in that text (try e.g. e5, Nf6, or g8f6).");
-      return;
-    }
-    setRelayInput("");
-    applyAiUciMoveRef.current(uci);
-  };
-
-  const handleRelayPasteAndPlay = async () => {
-    try {
-      const clip = await navigator.clipboard.readText();
-      if (!clip.trim()) {
-        setMessage("Clipboard is empty. Copy ChatGPT's move first.");
-        return;
-      }
-      setRelayInput(clip);
-      applyRelayReply(clip);
-    } catch {
-      setMessage("Clipboard read blocked — paste ChatGPT's reply in the box.");
-    }
-  };
+    triggerLocalSearch();
+  }, [accessKey, difficulty, mode, strength]);
 
   const applyHumanMove = useCallback((from: Square, to: Square, promote?: PromotionChoice) => {
     const current = gameRef.current;
@@ -448,9 +374,9 @@ export default function App() {
       setMessage("Draw.");
     } else {
       setMessage(current.isCheck() ? "Check." : `Played ${played.san}.`);
-      window.setTimeout(askEngine, 60);
+      window.setTimeout(askOpponent, 60);
     }
-  }, [askEngine, refresh]);
+  }, [askOpponent, refresh]);
 
   const onSquareClick = (square: Square) => {
     if (!humanTurn || thinking || isOver || promotion) return;
@@ -483,7 +409,7 @@ export default function App() {
     setMessage("Move undone.");
     setClockRunning(true);
     refresh();
-    if (game.turn() !== humanColor) window.setTimeout(askEngine, 90);
+    if (game.turn() !== humanColor) window.setTimeout(askOpponent, 90);
   };
 
   const startGame = () => {
@@ -504,31 +430,21 @@ export default function App() {
     setDepth(0);
     setEvaluation("0.0");
     setFlipped(humanColor === "b");
-    setRelayInput("");
-    setRelayCopied(false);
-    if (provider === "relay") {
-      const startFen = gameRef.current.fen();
-      const legal = rustReadyRef.current ? legal_moves(startFen).split(" ").filter(Boolean) : [];
-      setRelayPrompt(buildRelayStartPrompt(humanColor, startFen, legal));
-      setMessage(humanColor === "w" ? "Optional: Copy Start Prompt for ChatGPT, then play White." : "Copy Start Prompt for ChatGPT and apply its opening move.");
-    } else {
-      setRelayPrompt("");
-      setMessage(humanColor === "w" ? "White to move." : "Fennec to open.");
-    }
+    setMessage(humanColor === "w" ? "White to move." : "Fennec to open.");
     setClockRunning(true);
     setGameStarted(true);
     refresh();
-    if (humanColor === "b") window.setTimeout(askEngine, 100);
+    if (humanColor === "b") window.setTimeout(askOpponent, 100);
   };
 
   const statusText = flaggedColor
     ? (flaggedColor === humanColor ? "Fennec wins on time" : "You win on time")
     : isOver
-    ? game.isCheckmate() ? (humanTurn ? (provider === "relay" ? "Chat wins" : "Fennec wins") : "You win") : "Draw"
-    : thinking ? "Fennec thinking" : humanTurn ? "Your turn" : (provider === "relay" ? "Awaiting reply" : "Fennec to move");
+    ? game.isCheckmate() ? (humanTurn ? "Fennec wins" : "You win") : "Draw"
+    : thinking ? "Fennec thinking" : "Your turn";
 
-  const missingExternalKey = (provider === "gemini" || provider === "openai") && !activeApiKey.trim();
-  const enginesOnline = rustReady && (provider !== "stockfish" || engineState === "ready");
+  const missingKey = mode === "key" && !accessKey.trim();
+  const engineOnline = rustReady && (mode === "key" || engineState === "ready");
 
   const squares = Array.from({ length: 64 }, (_, index) => {
     const displayRow = Math.floor(index / 8);
@@ -591,8 +507,8 @@ export default function App() {
             <span className="brand-title">Fennec Gambit</span>
           </a>
           <span className="engine-pill">
-            <span className={`pip ${enginesOnline ? "ready" : ""}`} />
-            {enginesOnline ? "Ready" : engineState === "error" ? "Engine Error" : "Loading"}
+            <span className={`pip ${engineOnline ? "ready" : ""}`} />
+            {engineOnline ? "Ready" : engineState === "error" ? "Error" : "Loading"}
           </span>
         </header>
 
@@ -640,75 +556,45 @@ export default function App() {
             </div>
 
             <div className="field-group">
-              <div className="field-label">Engine Mode</div>
-              <div className="seg-grid four-col">
+              <div className="field-label">Mode</div>
+              <div className="seg-grid two-col">
                 <button
-                  className={`seg-btn compact ${provider === "stockfish" ? "active" : ""}`}
-                  onClick={() => { setProvider("stockfish"); writeStoredValue(PROVIDER_STORAGE_KEY, "stockfish"); }}
+                  className={`seg-btn compact ${mode === "standard" ? "active" : ""}`}
+                  onClick={() => { setMode("standard"); writeStoredValue(MODE_STORAGE_KEY, "standard"); }}
                 >
-                  <strong>Built-in</strong>
-                  <small>Stockfish 19</small>
+                  <strong>Standard</strong>
+                  <small>Offline play</small>
                 </button>
                 <button
-                  className={`seg-btn compact ${provider === "relay" ? "active" : ""}`}
-                  onClick={() => { setProvider("relay"); writeStoredValue(PROVIDER_STORAGE_KEY, "relay"); }}
+                  className={`seg-btn compact ${mode === "key" ? "active" : ""}`}
+                  onClick={() => { setMode("key"); writeStoredValue(MODE_STORAGE_KEY, "key"); }}
                 >
-                  <strong>Chat Relay</strong>
-                  <small>Free ChatGPT</small>
-                </button>
-                <button
-                  className={`seg-btn compact ${provider === "gemini" ? "active" : ""}`}
-                  onClick={() => { setProvider("gemini"); writeStoredValue(PROVIDER_STORAGE_KEY, "gemini"); }}
-                >
-                  <strong>Cloud A</strong>
-                  <small>Gemini Key</small>
-                </button>
-                <button
-                  className={`seg-btn compact ${provider === "openai" ? "active" : ""}`}
-                  onClick={() => { setProvider("openai"); writeStoredValue(PROVIDER_STORAGE_KEY, "openai"); }}
-                >
-                  <strong>Cloud B</strong>
-                  <small>OpenAI Key</small>
+                  <strong>Key Mode</strong>
+                  <small>Access key</small>
                 </button>
               </div>
 
-              {provider === "relay" && (
-                <p className="relay-setup-note">
-                  No API key needed. Copies a 1-line turn prompt for Free ChatGPT and reads any SAN/UCI reply.
-                </p>
-              )}
-
-              {(provider === "gemini" || provider === "openai") && (
+              {mode === "key" && (
                 <div className="key-box">
                   <input
-                    id="ai-api-key"
+                    id="access-key-input"
                     type="password"
                     autoComplete="off"
-                    placeholder={provider === "gemini" ? "Enter Gemini API key..." : "Enter OpenAI API key..."}
-                    value={provider === "gemini" ? geminiKey : openaiKey}
+                    placeholder="Enter access key..."
+                    value={accessKey}
                     onChange={(event) => {
                       const next = event.target.value;
-                      if (provider === "gemini") {
-                        setGeminiKey(next);
-                        writeStoredValue(GEMINI_STORAGE_KEY, next);
-                      } else {
-                        setOpenaiKey(next);
-                        writeStoredValue(OPENAI_STORAGE_KEY, next);
-                      }
+                      setAccessKey(next);
+                      writeStoredValue(KEY_STORAGE_KEY, next);
                     }}
                   />
-                  {activeApiKey && (
+                  {accessKey && (
                     <button
                       type="button"
                       className="btn-ghost"
                       onClick={() => {
-                        if (provider === "gemini") {
-                          setGeminiKey("");
-                          writeStoredValue(GEMINI_STORAGE_KEY, "");
-                        } else {
-                          setOpenaiKey("");
-                          writeStoredValue(OPENAI_STORAGE_KEY, "");
-                        }
+                        setAccessKey("");
+                        writeStoredValue(KEY_STORAGE_KEY, "");
                       }}
                     >
                       Clear
@@ -718,8 +604,8 @@ export default function App() {
               )}
             </div>
 
-            <button className="btn-primary start-cta" disabled={!enginesOnline || missingExternalKey} onClick={startGame}>
-              {!enginesOnline ? "Loading Engine…" : missingExternalKey ? "Enter API Key to Start" : "Start Match"}
+            <button className="btn-primary start-cta" disabled={!engineOnline || missingKey} onClick={startGame}>
+              {!engineOnline ? "Loading…" : missingKey ? "Enter Key to Start" : "Start Match"}
             </button>
           </div>
         </section>
@@ -736,8 +622,8 @@ export default function App() {
         </a>
         <div className="topbar-actions">
           <span className="engine-pill">
-            <span className={`pip ${thinking ? "busy" : enginesOnline ? "ready" : ""}`} />
-            {thinking ? "Calculating" : provider === "relay" ? "Chat Relay" : `${strength.label} · ${strength.rating}`}
+            <span className={`pip ${thinking ? "busy" : engineOnline ? "ready" : ""}`} />
+            {thinking ? "Thinking" : `${strength.label} · ${strength.rating}`}
           </span>
         </div>
       </header>
@@ -749,8 +635,8 @@ export default function App() {
               <span className={`seat-badge ${topColor === "w" ? "white" : "black"}`} />
               <div className="player-text">
                 <div className="name-line">
-                  <strong>{topIsHuman ? "You" : provider === "relay" ? "Chat" : "Fennec"}</strong>
-                  <span className="rating-tag">{topIsHuman ? (topColor === "w" ? "White" : "Black") : provider === "relay" ? "Relay" : strength.rating}</span>
+                  <strong>{topIsHuman ? "You" : "Fennec"}</strong>
+                  <span className="rating-tag">{topIsHuman ? (topColor === "w" ? "White" : "Black") : strength.rating}</span>
                 </div>
                 {renderCaptured(topColor)}
               </div>
@@ -769,8 +655,8 @@ export default function App() {
               <span className={`seat-badge ${bottomColor === "w" ? "white" : "black"}`} />
               <div className="player-text">
                 <div className="name-line">
-                  <strong>{!topIsHuman ? "You" : provider === "relay" ? "Chat" : "Fennec"}</strong>
-                  <span className="rating-tag">{!topIsHuman ? (bottomColor === "w" ? "White" : "Black") : provider === "relay" ? "Relay" : strength.rating}</span>
+                  <strong>{!topIsHuman ? "You" : "Fennec"}</strong>
+                  <span className="rating-tag">{!topIsHuman ? (bottomColor === "w" ? "White" : "Black") : strength.rating}</span>
                 </div>
                 {renderCaptured(bottomColor)}
               </div>
@@ -800,57 +686,13 @@ export default function App() {
             </div>
             <div className="match-status">{statusText}</div>
             <p className="status-note">{message}</p>
-            {provider === "relay" ? (
-              <div className="relay-box">
-                <div className="relay-actions">
-                  <button
-                    type="button"
-                    className="btn-secondary relay-btn"
-                    onClick={() => {
-                      const legal = rustReadyRef.current ? legal_moves(gameRef.current.fen()).split(" ").filter(Boolean) : [];
-                      const text = relayPrompt || buildRelayStartPrompt(humanColor, gameRef.current.fen(), legal);
-                      void copyRelayText(text, moveLog.length === 0 ? "Start prompt copied — paste in ChatGPT." : "Turn prompt copied — paste in ChatGPT.");
-                    }}
-                  >
-                    {relayCopied ? "Copied" : moveLog.length === 0 ? "Copy Start Prompt" : "Copy Turn"}
-                  </button>
-                  <button
-                    type="button"
-                    className="btn-primary relay-btn"
-                    disabled={humanTurn || isOver}
-                    onClick={() => { void handleRelayPasteAndPlay(); }}
-                  >
-                    Paste & Play
-                  </button>
-                </div>
-                <form
-                  className="relay-form"
-                  onSubmit={(event) => {
-                    event.preventDefault();
-                    applyRelayReply(relayInput);
-                  }}
-                >
-                  <input
-                    type="text"
-                    placeholder={humanTurn ? "Play your move first..." : "Paste ChatGPT move (e.g. e5, Nf6, g8f6)..."}
-                    value={relayInput}
-                    disabled={humanTurn || isOver}
-                    onChange={(event) => setRelayInput(event.target.value)}
-                  />
-                  <button type="submit" className="btn-secondary relay-apply" disabled={humanTurn || isOver || !relayInput.trim()}>
-                    Play
-                  </button>
-                </form>
+            <div className="eval-row">
+              <div className="eval-track" title="Evaluation bar">
+                <span className="eval-fill" style={{ width: `${evalBarPct}%` }} />
               </div>
-            ) : (
-              <div className="eval-row">
-                <div className="eval-track" title="Evaluation bar">
-                  <span className="eval-fill" style={{ width: `${evalBarPct}%` }} />
-                </div>
-                <span className="eval-num">{evaluation}</span>
-                {depth > 0 && <span className="depth-num">d{depth}</span>}
-              </div>
-            )}
+              <span className="eval-num">{evaluation}</span>
+              {depth > 0 && <span className="depth-num">d{depth}</span>}
+            </div>
           </div>
 
           <div className="card moves-card">

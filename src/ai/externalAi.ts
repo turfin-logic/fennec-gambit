@@ -1,8 +1,7 @@
-export type OpponentProvider = "stockfish" | "relay" | "gemini" | "openai";
+export type EngineMode = "standard" | "key";
 export type DifficultyLevel = "easy" | "medium" | "hard" | "master";
 
 export interface ExternalMoveRequest {
-  provider: "gemini" | "openai";
   apiKey: string;
   fen: string;
   history: string[];
@@ -14,7 +13,6 @@ export interface ExternalMoveRequest {
 export interface ExternalMoveResult {
   uci: string;
   note: string;
-  model: string;
 }
 
 const DIFFICULTY_GUIDANCE: Record<DifficultyLevel, string> = {
@@ -24,7 +22,7 @@ const DIFFICULTY_GUIDANCE: Record<DifficultyLevel, string> = {
   master: "Play at Grandmaster strength (~2600+ Elo). Evaluate candidate moves concretely, spot deep tactical refutations, and choose the objectively strongest continuation."
 };
 
-const GEMINI_THINKING_BUDGET: Record<DifficultyLevel, number> = {
+const THINKING_BUDGET: Record<DifficultyLevel, number> = {
   easy: 0,
   medium: 512,
   hard: 1536,
@@ -45,7 +43,7 @@ function buildPrompt(req: ExternalMoveRequest): string {
     `Castling rights: ${castling}`,
     `Game history (SAN): ${recentMoves}`,
     `Legal moves (UCI): ${req.legalMoves.join(" ")}`,
-    `Before picking a move: check all checks, captures, hanging pieces, and immediate mate threats (like Qh4/Qf2/Bc5 tactics).`,
+    `Before picking a move: inspect checks, captures, hanging pieces, and immediate mate threats.`,
     `Pick strictly ONE move from Legal moves above.`,
     `Return ONLY JSON: {"move":"<exact uci>","note":"<concise chess explanation, max 12 words>"}`
   ].join("\n");
@@ -79,7 +77,7 @@ function extractLegalMove(rawText: string, legalMoves: string[]): { uci: string;
         return { uci: matched, note: noteText };
       }
     } catch {
-      // Fall back to token match below.
+      // Fall back to token extraction below.
     }
   }
 
@@ -92,15 +90,14 @@ function extractLegalMove(rawText: string, legalMoves: string[]): { uci: string;
     }
   }
 
-  throw new Error("Invalid move response from external model.");
+  throw new Error("Invalid move response.");
 }
 
 async function parseErrorMessage(response: Response): Promise<string> {
   try {
-    const data = (await response.json()) as { error?: { message?: string } };
-    if (data?.error?.message) {
-      return data.error.message;
-    }
+    const data = (await response.json()) as { error?: { message?: string } | string };
+    if (typeof data?.error === "string") return data.error;
+    if (data?.error?.message) return data.error.message;
   } catch {
     // Ignore non-JSON error payloads.
   }
@@ -124,10 +121,16 @@ async function fetchWithRetry(
   }
 }
 
+function detectKeyRoute(apiKey: string): "hf" | "openai" | "google" {
+  if (apiKey.startsWith("hf_")) return "hf";
+  if (apiKey.startsWith("sk-")) return "openai";
+  return "google";
+}
+
 export async function requestExternalMove(req: ExternalMoveRequest): Promise<ExternalMoveResult> {
   const apiKey = req.apiKey.trim();
   if (!apiKey) {
-    throw new Error("API key is empty.");
+    throw new Error("Access key is empty.");
   }
   if (!req.legalMoves.length) {
     throw new Error("No legal moves available.");
@@ -135,10 +138,10 @@ export async function requestExternalMove(req: ExternalMoveRequest): Promise<Ext
 
   const prompt = buildPrompt(req);
   const temperature = req.difficulty === "easy" ? 0.55 : req.difficulty === "medium" ? 0.3 : 0.12;
+  const route = detectKeyRoute(apiKey);
 
-  if (req.provider === "gemini") {
-    const model = "gemini-2.5-flash";
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`;
+  if (route === "google") {
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(apiKey)}`;
     const response = await fetchWithRetry(
       url,
       {
@@ -151,7 +154,7 @@ export async function requestExternalMove(req: ExternalMoveRequest): Promise<Ext
             maxOutputTokens: 2048,
             responseMimeType: "application/json",
             thinkingConfig: {
-              thinkingBudget: GEMINI_THINKING_BUDGET[req.difficulty]
+              thinkingBudget: THINKING_BUDGET[req.difficulty]
             }
           }
         })
@@ -162,7 +165,7 @@ export async function requestExternalMove(req: ExternalMoveRequest): Promise<Ext
 
     if (!response.ok) {
       const msg = await parseErrorMessage(response);
-      throw new Error(`Cloud engine (${response.status}): ${msg}`);
+      throw new Error(`Remote error (${response.status}): ${msg}`);
     }
 
     const payload = (await response.json()) as {
@@ -177,11 +180,52 @@ export async function requestExternalMove(req: ExternalMoveRequest): Promise<Ext
         .trim() || parts.map((part) => part.text ?? "").join("\n").trim();
 
     if (!text) {
-      throw new Error("Cloud engine returned an empty response.");
+      throw new Error("Empty response from remote engine.");
     }
 
-    const extracted = extractLegalMove(text, req.legalMoves);
-    return { uci: extracted.uci, note: extracted.note, model };
+    return extractLegalMove(text, req.legalMoves);
+  }
+
+  if (route === "hf") {
+    const response = await fetchWithRetry(
+      "https://router.huggingface.co/v1/chat/completions",
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${apiKey}`
+        },
+        body: JSON.stringify({
+          model: "Qwen/Qwen2.5-72B-Instruct",
+          temperature,
+          max_tokens: 220,
+          messages: [
+            {
+              role: "system",
+              content: "You are a strong chess master. Analyze tactics carefully and reply only with valid JSON containing one legal UCI move."
+            },
+            { role: "user", content: prompt }
+          ]
+        })
+      },
+      req.signal,
+      1
+    );
+
+    if (!response.ok) {
+      const msg = await parseErrorMessage(response);
+      throw new Error(`Remote error (${response.status}): ${msg}`);
+    }
+
+    const payload = (await response.json()) as {
+      choices?: Array<{ message?: { content?: string | null } }>;
+    };
+    const text = payload.choices?.[0]?.message?.content?.trim() ?? "";
+    if (!text) {
+      throw new Error("Empty response from remote engine.");
+    }
+
+    return extractLegalMove(text, req.legalMoves);
   }
 
   const model = req.difficulty === "hard" || req.difficulty === "master" ? "gpt-4o" : "gpt-4o-mini";
@@ -212,7 +256,7 @@ export async function requestExternalMove(req: ExternalMoveRequest): Promise<Ext
 
   if (!response.ok) {
     const msg = await parseErrorMessage(response);
-    throw new Error(`Cloud engine (${response.status}): ${msg}`);
+    throw new Error(`Remote error (${response.status}): ${msg}`);
   }
 
   const payload = (await response.json()) as {
@@ -220,9 +264,8 @@ export async function requestExternalMove(req: ExternalMoveRequest): Promise<Ext
   };
   const text = payload.choices?.[0]?.message?.content?.trim() ?? "";
   if (!text) {
-    throw new Error("Cloud engine returned an empty response.");
+    throw new Error("Empty response from remote engine.");
   }
 
-  const extracted = extractLegalMove(text, req.legalMoves);
-  return { uci: extracted.uci, note: extracted.note, model };
+  return extractLegalMove(text, req.legalMoves);
 }
