@@ -184,6 +184,7 @@ export default function App() {
   const persona = BOT_PERSONAS[difficulty];
   const [fennecMood, setFennecMood] = useState<FennecMood>("smug");
   const [fennecQuip, setFennecQuip] = useState<string>(() => pickQuip("start").text);
+  const [chaosMode, setChaosMode] = useState<boolean>(true);
   const game = gameRef.current;
   const isOver = game.isGameOver() || flaggedColor !== null;
   const humanTurn = game.turn() === humanColor;
@@ -202,7 +203,17 @@ export default function App() {
     if (moveListRef.current) {
       moveListRef.current.scrollTop = moveListRef.current.scrollHeight;
     }
-  }, [moveLog.length]);
+    if (chaosMode && moveLog.length > 0 && moveLog.length % 5 === 0) {
+      const twists = [
+        "🌪️ CHAOS TWIST: Pawns are caffeinated! Play fast!",
+        "⚡ CHAOS TWIST: Blunder Shield OFF — no mercy!",
+        "🔥 CHAOS TWIST: Next capture gets a savage roast!",
+        "🎭 CHAOS TWIST: Mind games active — fake a blunder!"
+      ];
+      setFennecMood("hyped");
+      setFennecQuip(twists[Math.floor(Math.random() * twists.length)]);
+    }
+  }, [moveLog.length, chaosMode]);
 
   const applyOpponentMove = useCallback((uci: string, customNote?: string) => {
     const current = gameRef.current;
@@ -739,6 +750,24 @@ export default function App() {
 
       <section className="arena-grid">
         <div className="board-col">
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "6px" }}>
+            <button
+              type="button"
+              onClick={() => setChaosMode((v) => !v)}
+              style={{
+                padding: "4px 10px",
+                borderRadius: "999px",
+                fontSize: "12px",
+                fontWeight: 700,
+                cursor: "pointer",
+                border: "1px solid rgba(255,169,77,0.45)",
+                background: chaosMode ? "linear-gradient(135deg, #FF922B, #F03E3E)" : "rgba(255,255,255,0.08)",
+                color: "#FFFFFF"
+              }}
+            >
+              {chaosMode ? "🔥 Chaos Mode: ON" : "😴 Chaos Mode: OFF"}
+            </button>
+          </div>
           <FennecCompanion mood={fennecMood} quip={fennecQuip} botName={persona.name} botAvatar={persona.avatar} />
           <div className="player-row">
             <div className="player-id">
