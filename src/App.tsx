@@ -4,6 +4,8 @@ import initCore, { legal_moves, is_legal } from "./wasm/fennec_core.js";
 import { requestExternalMove, type DifficultyLevel, type EngineMode } from "./ai/externalAi";
 import { playChessSound, setSoundMuted } from "./audio/chessAudio";
 import { ChessPiece } from "./components/ChessPiece";
+import { FennecCompanion } from "./components/FennecCompanion";
+import { BOT_PERSONAS, pickQuip, type FennecMood } from "./data/fennecQuips";
 
 type EngineState = "loading" | "ready" | "error";
 type PromotionChoice = "q" | "r" | "b" | "n";
@@ -179,6 +181,9 @@ export default function App() {
   };
 
   const strength = STRENGTH_META[difficulty];
+  const persona = BOT_PERSONAS[difficulty];
+  const [fennecMood, setFennecMood] = useState<FennecMood>("smug");
+  const [fennecQuip, setFennecQuip] = useState<string>(() => pickQuip("start").text);
   const game = gameRef.current;
   const isOver = game.isGameOver() || flaggedColor !== null;
   const humanTurn = game.turn() === humanColor;
@@ -649,8 +654,8 @@ export default function App() {
                     className={`seg-btn compact ${difficulty === level ? "active" : ""}`}
                     onClick={() => setDifficulty(level)}
                   >
-                    <strong>{STRENGTH_META[level].label}</strong>
-                    <small>{STRENGTH_META[level].rating}</small>
+                    <strong>{BOT_PERSONAS[level].avatar} {BOT_PERSONAS[level].name}</strong>
+                    <small>{BOT_PERSONAS[level].rating}</small>
                   </button>
                 ))}
               </div>
@@ -734,6 +739,7 @@ export default function App() {
 
       <section className="arena-grid">
         <div className="board-col">
+          <FennecCompanion mood={fennecMood} quip={fennecQuip} botName={persona.name} botAvatar={persona.avatar} />
           <div className="player-row">
             <div className="player-id">
               <span className={`seat-badge ${topColor === "w" ? "white" : "black"}`} />
